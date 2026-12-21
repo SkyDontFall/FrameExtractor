@@ -21,6 +21,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -29,12 +30,16 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
@@ -42,8 +47,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.tailgunnerx.frameextractor.ui.theme.FrameExtractorTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -184,7 +193,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             // Issue #3: Material You Dynamic Color Theme (dark mode for video studio canvas)
-            FrameExtractorTheme(darkTheme = true, dynamicColor = true) {
+            FrameExtractorTheme(darkTheme = true, dynamicColor = false) {
                 FrameExtractorApp()
             }
         }
@@ -221,6 +230,13 @@ fun FrameExtractorApp() {
     var videoFileNameBase by remember { mutableStateOf<String?>(null) }
     var showSettingsMenu by remember { mutableStateOf(false) }
     var showChangelogDialog by remember { mutableStateOf(false) }
+    var savedFileName by remember { mutableStateOf<String?>(null) }
+    var saveError by remember { mutableStateOf<String?>(null) }
+    var recentUris by remember {
+        mutableStateOf(prefs.getString("recent_videos", "").orEmpty().split('\n').filter { it.isNotBlank() }.mapNotNull {
+            try { Uri.parse(it) } catch (_: Exception) { null }
+        })
+    }
 
     // Exact frame presentation timestamps (in microseconds) indexed for instant frame stepping
     var frameTimestampsUs by remember { mutableStateOf<LongArray?>(null) }
@@ -276,16 +292,18 @@ fun FrameExtractorApp() {
         }
     }
 
-    val pickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) {
+    fun openVideo(uri: Uri) {
             try {
+                try { context.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
                 retriever.setDataSource(context, uri)
             } catch (e: Exception) {
                 Toast.makeText(context, "Unable to open video: ${e.message}", Toast.LENGTH_LONG).show()
-                return@rememberLauncherForActivityResult
+                return
             }
             videoUri = uri
             videoFileNameBase = getVideoFileNameBase(context, uri)
+            recentUris = (listOf(uri) + recentUris.filterNot { it == uri }).take(12)
+            prefs.edit().putString("recent_videos", recentUris.joinToString("\n")).apply()
             currentPositionUs = 0L
             resetFineTuneSlider()
             isPlaying = false
@@ -328,7 +346,10 @@ fun FrameExtractorApp() {
                     }
                 }
             }
-        }
+    }
+
+    val pickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) openVideo(uri)
     }
 
     val prevInteractionSource = remember { MutableInteractionSource() }
@@ -420,617 +441,204 @@ fun FrameExtractorApp() {
         }
     }
 
+    var scale by remember(videoUri) { mutableFloatStateOf(1f) }
+    var offsetX by remember(videoUri) { mutableFloatStateOf(0f) }
+    var offsetY by remember(videoUri) { mutableFloatStateOf(0f) }
+    val tsList = frameTimestampsUs
+    val currentFrame = if (tsList != null && tsList.isNotEmpty()) {
+        (findClosestFrameIndex(tsList, currentPositionUs) + 1).coerceIn(1, tsList.size)
+    } else (currentPositionMs / msPerFrame).toInt() + 1
+    val totalFrames = if (tsList != null && tsList.isNotEmpty()) tsList.size
+        else if (totalFrameCount > 0) totalFrameCount else (videoDurationMs / msPerFrame).toInt() + 1
+    val timeFormatter = { value: Long ->
+        val seconds = value / 1000
+        String.format(Locale.US, "%02d:%02d.%03d", seconds / 60, seconds % 60, value % 1000)
+    }
+
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-            .windowInsetsPadding(WindowInsets.safeDrawing),
+        modifier = Modifier.fillMaxSize().background(Color.Black).windowInsetsPadding(WindowInsets.safeDrawing),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // --- TOP BAR ---
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Frame Extractor", color = Color.White, style = MaterialTheme.typography.titleLarge)
-                    IconButton(
-                        onClick = { showSettingsMenu = true },
-                        modifier = Modifier.padding(start = 6.dp).size(44.dp)
-                    ) {
-                        Icon(
-                            imageVector = SettingsIcon,
-                            contentDescription = "Settings",
-                            tint = Color(0xFFE040FB),
-                            modifier = Modifier.size(30.dp)
-                        )
-                    }
+        if (videoUri == null) {
+            Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, top = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("YOUR LIBRARY", color = Color(0xFF85858D), style = MaterialTheme.typography.labelMedium, letterSpacing = 2.sp)
+                    Text("Your moments", color = Color(0xFFF5F5F7), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                 }
-                if (videoUri != null) {
-                    val formattedFps = String.format(Locale.US, "%.1f", videoFps)
-                    Text("$videoResolution • $formattedFps FPS", color = Color.Gray, style = MaterialTheme.typography.bodyMedium)
+                IconButton(onClick = { showSettingsMenu = true }) {
+                    Icon(SettingsIcon, "Settings", tint = Color(0xFF9C9CA4))
                 }
             }
-
-            if (showSettingsMenu) {
-                AlertDialog(
-                    onDismissRequest = { showSettingsMenu = false },
-                    title = {
-                        Text("Settings", style = MaterialTheme.typography.titleLarge)
-                    },
-                    text = {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        showFineSelection = !showFineSelection
-                                        prefs.edit().putBoolean("show_fine_selection", showFineSelection).apply()
-                                        resetFineTuneSlider()
-                                    }
-                                    .padding(vertical = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                                    Text(
-                                        text = "Fine selection slider",
-                                        style = MaterialTheme.typography.bodyLarge
-                                    )
-                                    Text(
-                                        text = "Show ±10s precision scrubbing bar and millisecond timestamps",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Switch(
-                                    checked = showFineSelection,
-                                    onCheckedChange = { checked ->
-                                        showFineSelection = checked
-                                        prefs.edit().putBoolean("show_fine_selection", checked).apply()
-                                        resetFineTuneSlider()
-                                    }
-                                )
-                            }
-
-                            HorizontalDivider()
-
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        useVideoNameAndFrameNumber = !useVideoNameAndFrameNumber
-                                        prefs.edit().putBoolean("use_video_name_and_frame_number", useVideoNameAndFrameNumber).apply()
-                                    }
-                                    .padding(vertical = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                                    Text(
-                                        text = "Name frames by video & frame #",
-                                        style = MaterialTheme.typography.bodyLarge
-                                    )
-                                    Text(
-                                        text = "Save as <VideoName>_frame<N>.png instead of timestamp",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Switch(
-                                    checked = useVideoNameAndFrameNumber,
-                                    onCheckedChange = { checked ->
-                                        useVideoNameAndFrameNumber = checked
-                                        prefs.edit().putBoolean("use_video_name_and_frame_number", checked).apply()
-                                    }
-                                )
-                            }
-
-                            HorizontalDivider()
-
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        showChangelogDialog = true
-                                    }
-                                    .padding(vertical = 12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "Changelog",
-                                        style = MaterialTheme.typography.bodyLarge
-                                    )
-                                    Text(
-                                        text = "View release notes & version history (v1.3)",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Text(
-                                    text = "View",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-
-                            HorizontalDivider()
-
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        showSettingsMenu = false
-                                        val intent = android.content.Intent(
-                                            android.content.Intent.ACTION_VIEW,
-                                            Uri.parse("https://github.com/tailgunnerx/FrameExtractor")
-                                        )
-                                        context.startActivity(intent)
-                                    }
-                                    .padding(vertical = 12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "GitHub Repository",
-                                        style = MaterialTheme.typography.bodyLarge
-                                    )
-                                    Text(
-                                        text = "github.com/tailgunnerx/FrameExtractor",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                                Icon(
-                                    imageVector = OpenInNewIcon,
-                                    contentDescription = "Open GitHub Repository",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-                    },
-                    confirmButton = {
-                        TextButton(onClick = { showSettingsMenu = false }) {
-                            Text("Close")
-                        }
-                    }
-                )
-            }
-
-            if (showChangelogDialog) {
-                AlertDialog(
-                    onDismissRequest = { showChangelogDialog = false },
-                    title = {
-                        Text("Changelog", style = MaterialTheme.typography.titleLarge)
-                    },
-                    text = {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "v1.3",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = Color.White
-                                    )
-                                    Text(
-                                        text = "2026-12-14",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                                Text(
-                                    text = "• Added Settings option to name extracted frames using the original video filename and frame number (<VideoName>_frame<N>.png) instead of timestamp (#7)",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-
-                            HorizontalDivider()
-
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "v1.2",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = Color.White
-                                    )
-                                    Text(
-                                        text = "2026-11-23",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Text(
-                                    text = "• Added Settings popup with optional ±10s Fine Selection slider & millisecond timestamps (PR #6)\n" +
-                                        "• High-speed video scrubbing & playback engine (dynamic scaled previewing + instant full-res settle)\n" +
-                                        "• Background MediaExtractor frame timestamp indexing for exact +1/-1 frame stepping & instant pause\n" +
-                                        "• Full edge-to-edge display ignoring status bar / notch gap\n" +
-                                        "• Material You dynamic theme support & Android 13+ monochrome themed app icon",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-
-                            HorizontalDivider()
-
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "v1.1",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = Color.White
-                                    )
-                                    Text(
-                                        text = "2026-05-07",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Text(
-                                    text = "• BlueStacks & legacy Android storage permission compatibility fix",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-
-                            HorizontalDivider()
-
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "v1.0",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = Color.White
-                                    )
-                                    Text(
-                                        text = "2026-05-05",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Text(
-                                    text = "• Initial release",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    },
-                    confirmButton = {
-                        TextButton(onClick = { showChangelogDialog = false }) {
-                            Text("Back")
-                        }
-                    }
-                )
-            }
-
-            // Clean Icon Eject Button
-            if (videoUri != null) {
-                IconButton(
-                    onClick = {
-                        videoUri = null
-                        videoFileNameBase = null
-                        currentBitmap = null
-                        isPlaying = false
-                        currentPositionUs = 0L
-                        resetFineTuneSlider()
-                        videoDurationMs = 0L
-                        frameTimestampsUs = null
-                    },
-                    modifier = Modifier.padding(end = 8.dp)
-                ) {
-                    Icon(CloseIcon, contentDescription = "Eject Video", tint = MaterialTheme.colorScheme.error)
-                }
-            }
-
-            Button(onClick = { pickerLauncher.launch("video/*") }) {
-                Text(if (videoUri == null) "Open Video" else "Change")
-            }
-        }
-
-        // --- IMAGE VIEWER ---
-        var scale by remember(videoUri) { mutableFloatStateOf(1f) }
-        var offsetX by remember(videoUri) { mutableFloatStateOf(0f) }
-        var offsetY by remember(videoUri) { mutableFloatStateOf(0f) }
-
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .clipToBounds()
-                .pointerInput(Unit) {
-                    detectTransformGestures { _, pan, zoom, _ ->
-                        scale = (scale * zoom).coerceIn(1f, 5f)
-                        val panLimit = (scale - 1f) * 800f
-                        offsetX = (offsetX + pan.x).coerceIn(-panLimit, panLimit)
-                        offsetY = (offsetY + pan.y).coerceIn(-panLimit, panLimit)
-                    }
-                },
-            contentAlignment = Alignment.Center
-        ) {
-            if (currentBitmap != null) {
-                Image(
-                    bitmap = currentBitmap!!.asImageBitmap(),
-                    contentDescription = "Current Frame",
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = scale
-                            scaleY = scale
-                            translationX = offsetX
-                            translationY = offsetY
-                        }
-                )
-            } else {
-                Text(if (videoUri == null) "No video selected" else "Loading frame...", color = Color.Gray)
-            }
-        }
-
-        // --- TRADITIONAL MEDIA CONTROL BOARD ---
-        if (videoUri != null) {
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
-                modifier = Modifier.fillMaxWidth()
+            Button(
+                onClick = { pickerLauncher.launch(arrayOf("video/*")) },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 18.dp).heightIn(min = 62.dp),
+                shape = RoundedCornerShape(18.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1769E8))
             ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 16.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    // Frame & Speed Info Array
-                    val tsList = frameTimestampsUs
-                    val currentFrame = if (tsList != null && tsList.isNotEmpty()) {
-                        (findClosestFrameIndex(tsList, currentPositionUs) + 1).coerceIn(1, tsList.size)
-                    } else {
-                        (currentPositionMs / msPerFrame).toInt() + 1
+                Icon(AddIcon, null, modifier = Modifier.size(24.dp))
+                Spacer(Modifier.width(12.dp))
+                Text("Choose a video", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 10.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Recent videos", color = Color.White, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text("ON THIS DEVICE", color = Color(0xFF77777F), style = MaterialTheme.typography.labelSmall, letterSpacing = 1.sp)
+            }
+            if (recentUris.isEmpty()) {
+                Column(Modifier.fillMaxWidth().weight(1f).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                    Box(Modifier.size(76.dp).background(Color(0xFF111113), CircleShape), contentAlignment = Alignment.Center) {
+                        Icon(AddIcon, null, tint = Color(0xFF1769E8), modifier = Modifier.size(32.dp))
                     }
-                    val totalFrames = if (tsList != null && tsList.isNotEmpty()) {
-                        tsList.size
-                    } else if (totalFrameCount > 0) {
-                        totalFrameCount
-                    } else {
-                        (videoDurationMs / msPerFrame).toInt() + 1
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("Frame $currentFrame / $totalFrames", color = Color.White, style = MaterialTheme.typography.labelLarge)
-                        Text("${playSpeedFps.roundToInt()} FPS Speed", color = Color.Gray, style = MaterialTheme.typography.labelLarge)
-                    }
-                    if (showFineSelection) {
+                    Spacer(Modifier.height(18.dp))
+                    Text("Start with a video", color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(6.dp))
+                    Text("Choose a clip to find and save the perfect frame.", color = Color(0xFF85858D), style = MaterialTheme.typography.bodyMedium)
+                }
+            } else {
+                LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp), contentPadding = PaddingValues(bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    items(recentUris, key = { it.toString() }) { uri ->
+                        val name = getVideoFileNameBase(context, uri) ?: "Video"
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Color(0xFF111113)).border(1.dp, Color(0xFF1D1D20), RoundedCornerShape(18.dp))
+                                .clickable { openVideo(uri) }.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            val timeFormatter = { hours: Long, minutes: Int, seconds: Int, nanoseconds: Int ->
-                                String.format(Locale.US, "%02d:%02d:%02d.%03d", hours, minutes, seconds, nanoseconds / 1000000)
+                            Box(Modifier.size(width = 104.dp, height = 76.dp).clip(RoundedCornerShape(12.dp)).background(Brush.linearGradient(listOf(Color(0xFF97ADA5), Color(0xFF28433F), Color(0xFF142421)))), contentAlignment = Alignment.Center) {
+                                Text("▶", color = Color.White.copy(alpha = .85f), style = MaterialTheme.typography.titleLarge)
                             }
-                            val pos = currentPositionMs.toDuration(DurationUnit.MILLISECONDS).toComponents(timeFormatter)
-                            val total = videoDurationMs.toDuration(DurationUnit.MILLISECONDS).toComponents(timeFormatter)
-                            Text("$pos / $total", color = Color.White, style = MaterialTheme.typography.labelLarge)
-                        }
-                    }
-
-                    // Main Timeline Slider
-                    Slider(
-                        value = currentPositionMs.toFloat().coerceIn(0f, if (videoDurationMs > 0) videoDurationMs.toFloat() else 100f),
-                        onValueChange = {
-                            isScrubbing = true
-                            isPlaying = false
-                            val nextMs = if (showFineSelection) {
-                                ((it / msPerFrame).roundToLong() * msPerFrame).coerceIn(0L, videoDurationMs)
-                            } else {
-                                it.toLong().coerceIn(0L, videoDurationMs)
+                            Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
+                                Text(name, color = Color.White, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Spacer(Modifier.height(5.dp))
+                                Text("Tap to continue", color = Color(0xFF85858D), style = MaterialTheme.typography.bodySmall)
                             }
-                            val ts = frameTimestampsUs
-                            currentPositionUs = if (showFineSelection && ts != null && ts.isNotEmpty()) {
-                                ts[findClosestFrameIndex(ts, nextMs * 1000L)]
-                            } else {
-                                nextMs * 1000L
-                            }
-                            resetFineTuneSlider()
-                        },
-                        onValueChangeFinished = {
-                            isScrubbing = false
-                        },
-                        valueRange = 0f..(if (videoDurationMs > 0) videoDurationMs.toFloat() else 100f),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    if (showFineSelection) {
-                        Text(
-                            "Fine selection:",
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelLarge,
-                            modifier = Modifier.align(alignment = Alignment.Start).padding(horizontal = 8.dp)
-                        )
-
-                        // PR #6 Fine Selection Slider
-                        Slider(
-                            value = fineTunePositionOffset.toFloat(),
-                            onValueChange = {
-                                isScrubbing = true
-                                isPlaying = false
-                                fineTunePositionOffset = (it / msPerFrame).roundToLong() * msPerFrame
-                                val nextMs = (fineTunePositionCenter + fineTunePositionOffset).coerceIn(0L, videoDurationMs)
-                                val ts = frameTimestampsUs
-                                currentPositionUs = if (ts != null && ts.isNotEmpty()) {
-                                    ts[findClosestFrameIndex(ts, nextMs * 1000L)]
-                                } else {
-                                    nextMs * 1000L
-                                }
-                            },
-                            onValueChangeFinished = {
-                                isScrubbing = false
-                                resetFineTuneSlider()
-                            },
-                            valueRange = -10000f..10000f,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    // Player Control Wheel
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // Extract (Save) Button - always extracts full-resolution original frame
-                        FloatingActionButton(
-                            onClick = {
-                                if (isExtracting || currentBitmap == null) return@FloatingActionButton
-
-                                // Check for legacy permission on older devices (API 28 and below)
-                                if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
-                                    val permission = android.Manifest.permission.WRITE_EXTERNAL_STORAGE
-                                    if (context.checkSelfPermission(permission) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                                        permissionLauncher.launch(permission)
-                                        return@FloatingActionButton
-                                    }
-                                }
-
-                                isExtracting = true
-                                isPlaying = false
-                                val targetPositionUs = currentPositionUs
-                                val targetPositionMs = currentPositionMs
-                                val targetFrameNumber = currentFrame
-                                val targetFileName = if (useVideoNameAndFrameNumber) {
-                                    val baseName = videoFileNameBase?.takeIf { it.isNotBlank() } ?: "ExtractedFrame"
-                                    "${baseName}_frame${targetFrameNumber}.png"
-                                } else {
-                                    "ExtractedFrame_${targetPositionMs}ms.png"
-                                }
-                                scope.launch {
-                                    try {
-                                        withContext(Dispatchers.IO) {
-                                            // Decode full-resolution frame for saving
-                                            val fullResBitmap = decodePreviewFrame(
-                                                retriever = retriever,
-                                                timeUs = targetPositionUs,
-                                                videoWidth = videoWidth,
-                                                videoHeight = videoHeight,
-                                                fastPreview = false,
-                                                totalFrames = totalFrameCount,
-                                                frameTimestampsUs = frameTimestampsUs
-                                            ) ?: currentBitmap!!
-                                            saveBitmapToPictures(context, fullResBitmap, targetFileName)
-                                        }
-                                        Toast.makeText(context, "Saved $targetFileName to Pictures!", Toast.LENGTH_SHORT).show()
-                                    } catch (e: Exception) {
-                                        e.printStackTrace()
-                                        Toast.makeText(context, "Error saving frame: ${e.message}", Toast.LENGTH_LONG).show()
-                                    } finally {
-                                        isExtracting = false
-                                    }
-                                }
-                            },
-                            containerColor = Color.White,
-                            contentColor = Color.Black,
-                            modifier = Modifier.size(48.dp),
-                            shape = CircleShape
-                        ) {
-                            if (isExtracting) {
-                                CircularProgressIndicator(
-                                    color = Color.Black,
-                                    modifier = Modifier.size(24.dp),
-                                    strokeWidth = 3.dp
-                                )
-                            } else {
-                                Icon(
-                                    SaveIcon,
-                                    contentDescription = "Extract Frame",
-                                    tint = Color.Black,
-                                    modifier = Modifier.size(24.dp)
-                                )
-                            }
-                        }
-
-                        // Slow Down
-                        IconButton(onClick = { playSpeedFps = (playSpeedFps - 1f).coerceAtLeast(1f) }) {
-                            Icon(RemoveIcon, contentDescription = "Slower", tint = Color.Gray)
-                        }
-
-                        // Prev Frame
-                        IconButton(
-                            onClick = {
-                                isPlaying = false
-                                stepFrame(-1)
-                            },
-                            interactionSource = prevInteractionSource,
-                            modifier = Modifier.size(48.dp)
-                        ) {
-                            Icon(SkipPreviousIcon, contentDescription = "Prev Frame", tint = Color.White, modifier = Modifier.size(36.dp))
-                        }
-
-                        // Play/Pause
-                        FloatingActionButton(
-                            onClick = { isPlaying = !isPlaying },
-                            containerColor = if (isPlaying) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
-                            contentColor = if (isPlaying) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.size(64.dp),
-                            shape = CircleShape
-                        ) {
-                            Icon(
-                                imageVector = if (isPlaying) PauseIcon else PlayIcon,
-                                contentDescription = "Play/Pause",
-                                modifier = Modifier.size(36.dp)
-                            )
-                        }
-
-                        // Next Frame
-                        IconButton(
-                            onClick = {
-                                isPlaying = false
-                                stepFrame(1)
-                            },
-                            interactionSource = nextInteractionSource,
-                            modifier = Modifier.size(48.dp)
-                        ) {
-                            Icon(SkipNextIcon, contentDescription = "Next Frame", tint = Color.White, modifier = Modifier.size(36.dp))
-                        }
-
-                        // Speed Up
-                        IconButton(onClick = { playSpeedFps = (playSpeedFps + 1f).coerceAtMost(60f) }) {
-                            Icon(AddIcon, contentDescription = "Faster", tint = Color.Gray)
+                            Text("›", color = Color(0xFF77777F), style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(horizontal = 8.dp))
                         }
                     }
                 }
+            }
+            Text("Your videos stay on your device.", color = Color(0xFF77777F), style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(bottom = 14.dp))
+        } else {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { isPlaying = false; videoUri = null; currentBitmap = null }) { Text("‹  Library", color = Color(0xFFB8B8BF)) }
+                Text(videoFileNameBase ?: "Video", color = Color.White, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                IconButton(onClick = { showSettingsMenu = true }) { Icon(SettingsIcon, "Settings", tint = Color(0xFF9C9CA4)) }
+            }
+            Text("FIND YOUR FRAME", color = Color(0xFF85858D), style = MaterialTheme.typography.labelMedium, letterSpacing = 1.7.sp, modifier = Modifier.align(Alignment.Start).padding(start = 22.dp, bottom = 10.dp))
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp).clip(RoundedCornerShape(22.dp)).background(Color(0xFF111113)).pointerInput(Unit) {
+                detectTransformGestures { _, pan, zoom, _ ->
+                    scale = (scale * zoom).coerceIn(1f, 5f)
+                    val panLimit = (scale - 1f) * 800f
+                    offsetX = (offsetX + pan.x).coerceIn(-panLimit, panLimit)
+                    offsetY = (offsetY + pan.y).coerceIn(-panLimit, panLimit)
+                }
+            }, contentAlignment = Alignment.Center) {
+                if (currentBitmap != null) Image(currentBitmap!!.asImageBitmap(), "Current video frame", Modifier.fillMaxSize().graphicsLayer { scaleX = scale; scaleY = scale; translationX = offsetX; translationY = offsetY }, contentScale = ContentScale.Fit)
+                else CircularProgressIndicator(color = Color(0xFF1769E8))
+                Surface(Modifier.align(Alignment.TopStart).padding(12.dp), color = Color.Black.copy(alpha = .62f), shape = RoundedCornerShape(9.dp)) {
+                    Text("$videoResolution  ·  ${String.format(Locale.US, "%.1f", videoFps)} FPS", color = Color.White, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp))
+                }
+            }
+            Column(Modifier.fillMaxWidth().background(Color.Black).padding(horizontal = 20.dp, vertical = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text(timeFormatter(currentPositionMs), color = Color.White, style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.SemiBold)
+                    Text("of ${timeFormatter(videoDurationMs)}", color = Color(0xFF85858D), style = MaterialTheme.typography.bodyMedium)
+                }
+                Slider(
+                    value = currentPositionMs.toFloat().coerceIn(0f, if (videoDurationMs > 0) videoDurationMs.toFloat() else 100f),
+                    onValueChange = { value ->
+                        isScrubbing = true; isPlaying = false
+                        val ms = value.toLong().coerceIn(0L, videoDurationMs)
+                        currentPositionUs = if (tsList != null && tsList.isNotEmpty()) tsList[findClosestFrameIndex(tsList, ms * 1000)] else ms * 1000
+                        resetFineTuneSlider()
+                    }, onValueChangeFinished = { isScrubbing = false },
+                    valueRange = 0f..(if (videoDurationMs > 0) videoDurationMs.toFloat() else 100f),
+                    colors = SliderDefaults.colors(thumbColor = Color(0xFF1769E8), activeTrackColor = Color(0xFF1769E8), inactiveTrackColor = Color(0xFF29292D)),
+                    modifier = Modifier.fillMaxWidth().height(32.dp)
+                )
+                Row(Modifier.fillMaxWidth().height(54.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFF111113)), verticalAlignment = Alignment.CenterVertically) {
+                    repeat(11) { index ->
+                        Box(Modifier.weight(1f).fillMaxHeight().padding(horizontal = 1.dp, vertical = 5.dp).clip(RoundedCornerShape(3.dp)).background(if (index % 3 == 0) Color(0xFF3A514A) else Color(0xFF253A35)))
+                    }
+                    Box(Modifier.width(2.dp).fillMaxHeight(.82f).background(Color(0xFF1769E8)))
+                }
+                if (showFineSelection) {
+                    Text("Frame $currentFrame of $totalFrames  ·  ±10 sec", color = Color(0xFF85858D), style = MaterialTheme.typography.labelSmall, modifier = Modifier.align(Alignment.Start).padding(top = 7.dp))
+                    Slider(value = fineTunePositionOffset.toFloat(), onValueChange = { value ->
+                        isScrubbing = true; isPlaying = false
+                        fineTunePositionOffset = (value / msPerFrame).roundToLong() * msPerFrame
+                        val ms = (fineTunePositionCenter + fineTunePositionOffset).coerceIn(0L, videoDurationMs)
+                        currentPositionUs = tsList?.takeIf { it.isNotEmpty() }?.let { timestamps -> timestamps[findClosestFrameIndex(timestamps, ms * 1000)] } ?: ms * 1000
+                    }, onValueChangeFinished = { isScrubbing = false; resetFineTuneSlider() }, valueRange = -10000f..10000f, modifier = Modifier.fillMaxWidth().height(32.dp))
+                }
+                Row(Modifier.fillMaxWidth().padding(top = 5.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { isPlaying = false; stepFrame(-1) }, interactionSource = prevInteractionSource, modifier = Modifier.size(54.dp)) { Icon(SkipPreviousIcon, "Previous frame", tint = Color.White, modifier = Modifier.size(30.dp)) }
+                    Spacer(Modifier.width(20.dp))
+                    FloatingActionButton(onClick = { isPlaying = !isPlaying }, containerColor = Color(0xFF1769E8), contentColor = Color.White, modifier = Modifier.size(54.dp), shape = CircleShape) {
+                        Icon(if (isPlaying) PauseIcon else PlayIcon, if (isPlaying) "Pause" else "Play", modifier = Modifier.size(27.dp))
+                    }
+                    Spacer(Modifier.width(20.dp))
+                    IconButton(onClick = { isPlaying = false; stepFrame(1) }, interactionSource = nextInteractionSource, modifier = Modifier.size(54.dp)) { Icon(SkipNextIcon, "Next frame", tint = Color.White, modifier = Modifier.size(30.dp)) }
+                }
+                Button(
+                    onClick = {
+                        if (isExtracting || currentBitmap == null) return@Button
+                        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P && context.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                            permissionLauncher.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE); return@Button
+                        }
+                        isExtracting = true; isPlaying = false
+                        val targetUs = currentPositionUs; val targetMs = currentPositionMs
+                        val fileName = if (useVideoNameAndFrameNumber) "${videoFileNameBase ?: "ExtractedFrame"}_frame${currentFrame}.png" else "ExtractedFrame_${targetMs}ms.png"
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) {
+                                    val bitmap = decodePreviewFrame(retriever, targetUs, videoWidth, videoHeight, false, totalFrameCount, frameTimestampsUs) ?: currentBitmap!!
+                                    saveBitmapToPictures(context, bitmap, fileName)
+                                }
+                                savedFileName = fileName
+                            } catch (e: Exception) { saveError = e.message ?: "Please try saving the frame again." }
+                            finally { isExtracting = false }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(top = 5.dp),
+                    shape = RoundedCornerShape(17.dp), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1769E8)), enabled = !isExtracting
+                ) {
+                    if (isExtracting) CircularProgressIndicator(Modifier.size(22.dp), color = Color.White, strokeWidth = 2.dp)
+                    else { Icon(SaveIcon, null, modifier = Modifier.size(20.dp)); Spacer(Modifier.width(9.dp)); Text("Save frame", fontWeight = FontWeight.SemiBold) }
+                }
+                Text("Saved in Pictures · FrameExtractor", color = Color(0xFF77777F), style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 7.dp, bottom = 2.dp))
             }
         }
     }
+
+    if (showSettingsMenu) AlertDialog(
+        onDismissRequest = { showSettingsMenu = false }, title = { Text("Settings") },
+        text = { Column {
+            Row(Modifier.fillMaxWidth().clickable { showFineSelection = !showFineSelection; prefs.edit().putBoolean("show_fine_selection", showFineSelection).apply(); resetFineTuneSlider() }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) { Text("Fine selection"); Text("Show precision slider and frame count", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                Switch(showFineSelection, onCheckedChange = { showFineSelection = it; prefs.edit().putBoolean("show_fine_selection", it).apply(); resetFineTuneSlider() })
+            }
+            HorizontalDivider()
+            Row(Modifier.fillMaxWidth().clickable { useVideoNameAndFrameNumber = !useVideoNameAndFrameNumber; prefs.edit().putBoolean("use_video_name_and_frame_number", useVideoNameAndFrameNumber).apply() }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) { Text("Name by video and frame"); Text("Use the clip name in saved PNG files", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                Switch(useVideoNameAndFrameNumber, onCheckedChange = { useVideoNameAndFrameNumber = it; prefs.edit().putBoolean("use_video_name_and_frame_number", it).apply() })
+            }
+            HorizontalDivider()
+            TextButton(onClick = { showSettingsMenu = false; showChangelogDialog = true }) { Text("Changelog") }
+            TextButton(onClick = { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse("https://github.com/tailgunnerx/FrameExtractor"))) }) { Text("GitHub repository") }
+        } }, confirmButton = { TextButton(onClick = { showSettingsMenu = false }) { Text("Done") } }
+    )
+    if (showChangelogDialog) AlertDialog(onDismissRequest = { showChangelogDialog = false }, title = { Text("Frame Extractor") }, text = { Text("Version 1.3\n\nFrame extraction, precise frame stepping, and local PNG saves.") }, confirmButton = { TextButton(onClick = { showChangelogDialog = false }) { Text("Done") } })
+    if (savedFileName != null) AlertDialog(
+        onDismissRequest = { savedFileName = null }, title = { Text("Frame saved", color = Color(0xFF70C995)) },
+        text = { Column { Text(savedFileName!!); Spacer(Modifier.height(6.dp)); Text("Pictures / FrameExtractor", color = MaterialTheme.colorScheme.onSurfaceVariant) } },
+        confirmButton = { TextButton(onClick = { savedFileName = null }) { Text("Done") } },
+        dismissButton = { TextButton(onClick = { savedFileName = null; videoUri = null; currentBitmap = null }) { Text("Extract another") } }
+    )
+    if (saveError != null) AlertDialog(
+        onDismissRequest = { saveError = null }, title = { Text("Couldn’t save frame") },
+        text = { Text(saveError!!) },
+        confirmButton = { TextButton(onClick = { saveError = null }) { Text("Done") } },
+        dismissButton = { TextButton(onClick = { saveError = null }) { Text("Close") } }
+    )
 }
 
 /**
