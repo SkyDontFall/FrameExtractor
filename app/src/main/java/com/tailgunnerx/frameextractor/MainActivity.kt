@@ -1,6 +1,7 @@
 package com.tailgunnerx.frameextractor
 
 import android.content.ContentValues
+import android.content.Intent
 import android.graphics.Bitmap
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -184,6 +185,7 @@ val OpenInNewIcon = ImageVector.Builder("OpenInNew", 24.dp, 24.dp, 24f, 24f).app
 }.build()
 
 class MainActivity : ComponentActivity() {
+    private var incomingVideoUri by mutableStateOf<Uri?>(null)
     override fun onCreate(savedInstanceState: Bundle?) {
         // Issue #2: Edge-to-edge full screen with transparent status/navigation bars
         enableEdgeToEdge(
@@ -191,17 +193,34 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) incomingVideoUri = extractVideoUri(intent)
         setContent {
             // Issue #3: Material You Dynamic Color Theme (dark mode for video studio canvas)
             FrameExtractorTheme(darkTheme = true, dynamicColor = false) {
-                FrameExtractorApp()
+                FrameExtractorApp(incomingVideoUri) { incomingVideoUri = null }
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val uri = extractVideoUri(intent)
+        if (uri != null) incomingVideoUri = uri
+        else Toast.makeText(this, "No video was provided", Toast.LENGTH_LONG).show()
+    }
+}
+
+private fun extractVideoUri(intent: Intent?): Uri? = when (intent?.action) {
+    Intent.ACTION_VIEW -> intent.data
+    Intent.ACTION_SEND -> if (android.os.Build.VERSION.SDK_INT >= 33) {
+        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+    } else @Suppress("DEPRECATION") { intent.getParcelableExtra(Intent.EXTRA_STREAM) }
+    else -> null
 }
 
 @Composable
-fun FrameExtractorApp() {
+fun FrameExtractorApp(incomingVideoUri: Uri? = null, onIncomingVideoConsumed: () -> Unit = {}) {
     val context = LocalContext.current
     var videoUri by remember { mutableStateOf<Uri?>(null) }
     var currentBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -292,9 +311,11 @@ fun FrameExtractorApp() {
         }
     }
 
-    fun openVideo(uri: Uri) {
+    fun loadVideo(uri: Uri, persistPickerAccess: Boolean = false) {
             try {
-                try { context.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
+                if (persistPickerAccess) {
+                    try { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
+                }
                 retriever.setDataSource(context, uri)
             } catch (e: Exception) {
                 Toast.makeText(context, "Unable to open video: ${e.message}", Toast.LENGTH_LONG).show()
@@ -305,6 +326,7 @@ fun FrameExtractorApp() {
             recentUris = (listOf(uri) + recentUris.filterNot { it == uri }).take(12)
             prefs.edit().putString("recent_videos", recentUris.joinToString("\n")).apply()
             currentPositionUs = 0L
+            currentBitmap = null
             resetFineTuneSlider()
             isPlaying = false
             frameTimestampsUs = null
@@ -348,8 +370,14 @@ fun FrameExtractorApp() {
             }
     }
 
+    LaunchedEffect(incomingVideoUri) {
+        val uri = incomingVideoUri ?: return@LaunchedEffect
+        loadVideo(uri)
+        onIncomingVideoConsumed()
+    }
+
     val pickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) openVideo(uri)
+        if (uri != null) loadVideo(uri, persistPickerAccess = true)
     }
 
     val prevInteractionSource = remember { MutableInteractionSource() }
@@ -499,7 +527,7 @@ fun FrameExtractorApp() {
                         val name = getVideoFileNameBase(context, uri) ?: "Video"
                         Row(
                             Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Color(0xFF111113)).border(1.dp, Color(0xFF1D1D20), RoundedCornerShape(18.dp))
-                                .clickable { openVideo(uri) }.padding(10.dp),
+                                .clickable { loadVideo(uri, persistPickerAccess = true) }.padding(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(Modifier.size(width = 104.dp, height = 76.dp).clip(RoundedCornerShape(12.dp)).background(Brush.linearGradient(listOf(Color(0xFF97ADA5), Color(0xFF28433F), Color(0xFF142421)))), contentAlignment = Alignment.Center) {
